@@ -3,7 +3,7 @@
 Workers fail. Agents continue.
 
 AgentInfra is an experimental execution platform for long-running tool-using agents.
-M0 runs a bounded Terraform fixture audit locally with a deterministic mock provider.
+The local runtime runs a bounded Terraform fixture audit with a deterministic mock provider.
 
 ## Local quickstart
 
@@ -25,4 +25,29 @@ Run metadata identifies the provider and terminal reason. Mock runs carry no tok
 The CLI works offline and needs no credentials. Export settings from
 [.env.example](.env.example) to override defaults. The demo reads only bundled synthetic
 Terraform JSON. It performs static checks without invoking Terraform. The optional
-Responses adapter is exercised with mocked HTTP. M0 keeps execution state in memory.
+Responses adapter is exercised with mocked HTTP. The demo keeps execution state in memory.
+
+## Durable local execution
+
+```sh
+.venv/bin/agentinfra submit --fixture unsafe --request-id audit-1
+.venv/bin/agentinfra worker --once
+.venv/bin/agentinfra status RUN_ID
+.venv/bin/agentinfra events RUN_ID
+.venv/bin/agentinfra report RUN_ID
+```
+
+Replace `RUN_ID` with the ID from `submit`. Use a new request ID for a new run.
+Repeating a request ID with the same inputs returns its existing run ID. Set
+`AGENTINFRA_DATA_DIR` to change the default storage directory, `out/state`.
+
+SQLite stores the cursor, committed steps, model attempt reservations, and
+synthetic effect receipts. Reports and step outputs are stored by SHA-256 and
+verified when read. If a worker is killed, run `worker --once` again against the
+same directory. The worker resumes from the committed cursor, and an interrupted
+model attempt still counts against its budget. `reconcile` returns interrupted
+runs to the local pending state for inspection or later pickup.
+
+The local store supports one worker at a time on a POSIX filesystem. Recovery
+tests kill the worker at commit boundaries and verify the completed report and
+a single committed synthetic effect. The durable worker uses the mock provider.
