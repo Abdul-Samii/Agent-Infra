@@ -1,0 +1,11 @@
+{
+  "resource": {
+    "aws_security_group": {"fixture": {"ingress": [
+      {"protocol": "tcp", "from_port": 22, "to_port": 22, "cidr_blocks": ["0.0.0.0/0"]}
+    ]}},
+    "aws_s3_bucket_public_access_block": {"fixture": {
+      "block_public_acls": false, "ignore_public_acls": true,
+      "block_public_policy": false, "restrict_public_buckets": true
+    }}
+  }
+}
