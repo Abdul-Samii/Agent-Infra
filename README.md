@@ -48,11 +48,15 @@ synthetic effect. AgentInfra’s local recovery P95 was 0.801 s across 25 trials
 with a resumed commit, including queue and lease waiting. See the
 [results and limitations](docs/recovery.md).
 
+The Paris AWS sandbox also completed a mock smoke audit and recovered one
+interrupted ECS audit with its committed checkpoint and single effect intact.
+See the [sandbox observations](docs/recovery.md#aws-sandbox-validation).
+
 ## Scope and cleanup
 
-This release candidate covers local execution and emulated AWS integration.
-Real AWS, live models, and production workloads remain unverified. Receipt
-deduplication applies to the bundled synthetic effect. Local mock and emulator
+This release candidate covers local execution, emulated AWS integration, and
+a controlled AWS sandbox drill. Live-model behavior and production workloads
+remain unverified. Receipt deduplication applies to the bundled synthetic effect. Local mock and emulator
 checks incurred $0 in AWS and model request charges. Local machine costs were
 unmeasured. Use `docker compose down` when finished with the emulator stack.
 Stopping the emulator clears its in-memory resources.
