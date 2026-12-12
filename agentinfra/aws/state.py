@@ -1,3 +1,4 @@
+import json
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -8,6 +9,13 @@ from boto3.dynamodb.types import TypeDeserializer, TypeSerializer
 from botocore.exceptions import ClientError
 
 from agentinfra.storage.leases import TERMINAL, Claim, Lease
+from agentinfra.storage.lifecycle import (
+    Action,
+    check_budget,
+    control_result,
+    pending_status,
+    transition,
+)
 from agentinfra.storage.protocols import Record
 from agentinfra.storage.sqlite import VERSION, StateError, now_iso
 
@@ -113,6 +121,7 @@ class DynamoState:
         row = self._read(self.pk(run_id), "META")
         if row is None:
             raise StateError("unknown_run")
+        row.setdefault("control_intent", "NONE")
         return row
 
     def _event(self, row: Record, kind: str, cursor: int, detail: str | None = None) -> Record:
@@ -127,6 +136,8 @@ class DynamoState:
             "kind": kind,
             "cursor": cursor,
             "detail": detail,
+            "version": row["version"],
+            "worker_id": row["owner"],
             "fence": row["fence"],
             "generation": row["generation"],
         }
@@ -151,6 +162,8 @@ class DynamoState:
         digest: str,
         config: str,
         duration: float,
+        *,
+        replay_of: str | None = None,
     ) -> tuple[str, bool]:
         key = f"REQUEST#{key_hash}"
         for _ in range(8):
@@ -165,6 +178,7 @@ class DynamoState:
                 "sk": "META",
                 "id": run_id,
                 "version": VERSION,
+                "replay_of": replay_of,
                 "fixture": fixture,
                 "digest": digest,
                 "config": config,
@@ -220,6 +234,7 @@ class DynamoState:
             "deadline",
             "cursor",
             "pending_model",
+            "control_intent",
             "model_attempts",
             "tool_attempts",
             "report",
@@ -234,6 +249,8 @@ class DynamoState:
         )
         return {
             **{key: row[key] for key in keys},
+            "replay_of": row.get("replay_of"),
+            "known_cost_usd": 0,
             "known_usage": None,
             "reserved_attempts": int(row["active_attempt"] is not None),
         }
@@ -302,6 +319,75 @@ class DynamoState:
         row.update(status="FAILED", reason=reason, owner=None, lease_until=None, pending_model=None)
         return [*records, self._event(row, "failed", row["cursor"], reason)]
 
+    def _apply_control(self, row: Record, target: str) -> list[Record]:
+        records = self._abandon_attempt(row, "worker_lost")
+        row.update(status=target, control_intent="NONE", owner=None, lease_until=None)
+        if target == "CANCELED":
+            row.update(reason="canceled", pending_model=None)
+        return [*records, self._event(row, target.lower(), row["cursor"])]
+
+    def control(self, run_id: str, action: Action, request_key: str | None = None) -> Record:
+        def change(row):
+            generation = row["generation"]
+            if action == "resume":
+                if request_key is None:
+                    raise StateError("resume_key_required")
+                key = f"RESUME#{request_key}"
+                existing = self._read(row["pk"], key)
+                if existing:
+                    return control_result(
+                        run_id,
+                        "QUEUED",
+                        "NONE",
+                        existing["generation"],
+                        False,
+                    ), None
+            outcome = transition(row, action, self.clock())
+            if outcome is None:
+                return control_result(
+                    run_id,
+                    row["status"],
+                    row["control_intent"],
+                    generation,
+                    False,
+                ), None
+            status, intent = outcome
+            if action == "resume":
+                generation += 1
+                row.update(
+                    status="QUEUED",
+                    generation=generation,
+                    dispatch_status="PENDING",
+                    dispatch_attempts=0,
+                    next_try=0,
+                    dlq_observed=False,
+                )
+                records = [
+                    {"pk": row["pk"], "sk": key, "generation": generation},
+                    self._event(row, "resumed", row["cursor"]),
+                    self._event(row, "dispatch_pending", row["cursor"]),
+                ]
+            elif intent != "NONE":
+                row["control_intent"] = intent
+                records = [self._event(row, action + "_requested", row["cursor"])]
+            else:
+                records = self._apply_control(row, status)
+            return control_result(run_id, status, intent, generation, True), records
+
+        return self._mutate(run_id, change)
+
+    def control_boundary(self, run_id: str, cursor: int) -> bool:
+        def change(row):
+            self._current(row, cursor, check_deadline=False)
+            status = pending_status(row)
+            return (True, self._apply_control(row, status)) if status else (False, None)
+
+        # The worker can skip a write when there is no intent. Reservations and
+        # terminal commits still check the latest revision inside their mutations.
+        if not pending_status(self.get(run_id)):
+            return False
+        return self._mutate(run_id, change)
+
     def claim(
         self, run_id: str, generation: int, owner: str, seconds: float, max_takeovers: int
     ) -> Claim:
@@ -311,10 +397,14 @@ class DynamoState:
             now = self.clock()
             if row["lease_until"] is not None and row["lease_until"] > now:
                 return Claim("busy", remaining=row["lease_until"] - now), None
-            if row["deadline"] <= now or row["fence"] > max_takeovers:
+            if target := pending_status(row):
+                return Claim("obsolete"), self._apply_control(row, target)
+            interrupted = row["status"] == "RUNNING"
+            takeovers = row.get("takeovers", max(0, row["fence"] - 1))
+            if row["deadline"] <= now or (interrupted and takeovers >= max_takeovers):
                 reason = "deadline" if row["deadline"] <= now else "takeover_limit"
                 return Claim("failed"), self._fail(row, reason)
-            interrupted = row["status"] == "RUNNING"
+            row["takeovers"] = takeovers + int(interrupted)
             records = self._abandon_attempt(row, "worker_lost")
             fence = row["fence"] + 1
             row.update(status="RUNNING", owner=owner, fence=fence, lease_until=now + seconds)
@@ -343,6 +433,8 @@ class DynamoState:
         def change(row):
             if not self._owns(row, lease):
                 return False, None
+            if target := pending_status(row):
+                return True, self._apply_control(row, target)
             records = self._abandon_attempt(row, "worker_shutdown")
             row.update(status="QUEUED", owner=None, lease_until=None)
             return True, [*records, self._event(row, "worker_shutdown", row["cursor"])]
@@ -360,12 +452,19 @@ class DynamoState:
     ) -> tuple[str, int]:
         def change(row):
             self._current(row, cursor)
+            if pending_status(row):
+                raise StateError("control_pending")
             if row["model_attempts"] >= max_calls:
                 raise StateError("model_limit")
             if row["cursor_attempts"] > max_retries:
                 raise StateError(row["last_attempt_reason"] or "retry_limit")
             if row["active_attempt"] is not None:
                 raise StateError("attempt_already_reserved")
+            check_budget(
+                json.loads(row["config"]),
+                row["reserved_input_units"] + input_bound,
+                row["reserved_output_units"] + output_bound,
+            )
             attempt_id = str(uuid4())
             ordinal = row["model_attempts"] + 1
             row["model_attempts"] = ordinal
@@ -410,6 +509,8 @@ class DynamoState:
     def reserve_tool(self, run_id: str, cursor: int, maximum: int) -> None:
         def change(row):
             self._current(row, cursor)
+            if pending_status(row):
+                raise StateError("control_pending")
             if row["tool_attempts"] >= maximum:
                 raise StateError("tool_limit")
             row["tool_attempts"] += 1
@@ -505,7 +606,11 @@ class DynamoState:
         input_hash: str | None = None,
     ) -> None:
         def change(row):
-            self._current(row, cursor, check_deadline=artifact is not None)
+            self._current(row, cursor, check_deadline=False)
+            if target := pending_status(row):
+                return None, self._apply_control(row, target)
+            if artifact is not None and self.clock() >= row["deadline"]:
+                raise StateError("deadline")
             if (artifact is None) != (input_hash is None):
                 raise StateError("invalid_terminal_record")
             if artifact is None:
@@ -575,6 +680,8 @@ class DynamoState:
                 or (row["lease_until"] is not None and row["lease_until"] > now)
             ):
                 return False, None
+            if target := pending_status(row):
+                return True, self._apply_control(row, target)
             reason = "delivery_exhausted" if row.get("dlq_observed") else "deadline"
             return True, self._fail(row, reason)
 

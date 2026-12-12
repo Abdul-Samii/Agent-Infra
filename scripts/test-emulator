@@ -21,7 +21,7 @@ scripts/emulator-package
 "${compose[@]}" build emulator bootstrap fault-worker
 "${compose[@]}" up -d emulator
 "${compose[@]}" run --rm bootstrap
-"$bin/pytest" -q -m emulator tests/test_aws_adapters.py
+"$bin/pytest" -q -m emulator tests/test_aws_adapters.py tests/test_lifecycle.py
 "${compose[@]}" up -d control reconciler fault-worker
 "$bin/python" scripts/verify-emulator-recovery.py "$project" after_effect_commit
 "${compose[@]}" stop worker-a worker-b
