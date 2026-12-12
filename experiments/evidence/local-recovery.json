@@ -1,0 +1,46 @@
+{
+  "scope": "SQLite, local worker processes, deterministic mock provider",
+  "benchmark_base_commit": "2f6c48b626a857aebfb4e2b84640c4bed41e829e",
+  "frozen_manifest_sha256": "1646a0256804c3248d02911160f3dd9e2532466292abade18e6e444d12dd06be",
+  "seed": 20261212,
+  "fault": "barrier-synchronized worker SIGKILL",
+  "attempted": 125,
+  "verified": 125,
+  "failed": 0,
+  "baselines": {
+    "stateless": {
+      "no_fault_n": 10,
+      "no_fault_median_s": 0.456,
+      "fault_n": 30,
+      "faults_verified": 30,
+      "reexecuted_step_positions": 155,
+      "repeated_model_attempts": 90,
+      "durable_recovery_samples": 0,
+      "durable_recovery_p95_seconds": null
+    },
+    "checkpoint": {
+      "no_fault_n": 10,
+      "no_fault_median_s": 0.495,
+      "fault_n": 30,
+      "faults_verified": 30,
+      "reexecuted_step_positions": 0,
+      "repeated_model_attempts": 5,
+      "durable_recovery_samples": 25,
+      "durable_recovery_p95_seconds": 0.379
+    },
+    "full": {
+      "no_fault_n": 10,
+      "no_fault_median_s": 0.496,
+      "fault_n": 30,
+      "faults_verified": 30,
+      "reexecuted_step_positions": 0,
+      "repeated_model_attempts": 5,
+      "durable_recovery_samples": 25,
+      "durable_recovery_p95_seconds": 0.801
+    }
+  },
+  "supported_effect_trials": 5,
+  "effect_trials_with_one_commit": 5,
+  "aws_and_model_request_cost_usd": 0,
+  "local_compute_cost": null
+}

@@ -31,6 +31,7 @@ from agentinfra.queue.sqlite import LocalQueue
 from agentinfra.storage.artifacts import ArtifactError, Artifacts
 from agentinfra.storage.lifecycle import ACTIONS
 from agentinfra.storage.sqlite import SQLite, StateError
+from agentinfra.timeline import read_timeline, render_timeline
 from agentinfra.tools.registry import ToolError
 
 
@@ -51,9 +52,11 @@ def main() -> int:
     submission.add_argument("--fixture", choices=("safe", "unsafe"), required=True)
     submission.add_argument("--provider", choices=("mock",), default="mock")
     submission.add_argument("--request-id", required=True, type=request_id)
-    for name in ("status", "events", "report"):
+    for name in ("status", "events", "report", "timeline"):
         command = commands.add_parser(name)
         command.add_argument("run_id", type=UUID)
+        if name == "timeline":
+            command.add_argument("--json", action="store_true")
         if name == "events":
             command.add_argument("--after", type=int, default=0)
             command.add_argument("--limit", type=int, default=100)
@@ -105,7 +108,7 @@ def request_id(value: str) -> str:
 
 
 def durable_command(args: argparse.Namespace, backend: AWSSettings) -> int:
-    read_only = args.command in ("status", "events", "report")
+    read_only = args.command in ("status", "events", "report", "timeline")
     try:
         remote = backend.backend != "sqlite"
         if args.command == "bootstrap-emulator":
@@ -160,6 +163,11 @@ def durable_command(args: argparse.Namespace, backend: AWSSettings) -> int:
                             print(json.dumps(output), flush=True)
                         time.sleep(max(0.1, settings.poll_seconds))
                         output = reconciler.run()
+            elif args.command == "timeline":
+                output = read_timeline(store, str(args.run_id))
+                if not args.json:
+                    print(render_timeline(output))
+                    return 0
             elif args.command == "status":
                 output = store.status(str(args.run_id))
             elif args.command == "events":
