@@ -5,6 +5,7 @@ from collections.abc import Callable
 from contextlib import suppress
 from uuid import UUID, uuid4
 
+from botocore.exceptions import BotoCoreError, ClientError
 from pydantic import ValidationError
 
 from agentinfra.config import Scheduling
@@ -15,6 +16,7 @@ from agentinfra.storage.protocols import Record
 from agentinfra.storage.sqlite import SQLite, StateError
 
 BATCH = 100
+TRANSPORT_ERRORS = (sqlite3.Error, BotoCoreError, ClientError)
 
 
 class Reconciler:
@@ -108,13 +110,21 @@ class Reconciler:
 
 
 class Scheduler:
-    def __init__(self, store: SQLite, queue: LocalQueue, worker: Worker, settings: Scheduling):
+    def __init__(
+        self,
+        store,
+        queue,
+        worker: Worker,
+        settings: Scheduling,
+        *,
+        reconcile_inline: bool = True,
+    ):
         self.store = store
         self.queue = queue
         self.worker = worker
         self.settings = settings
         self.owner = str(uuid4())
-        self.reconciler = Reconciler(store, queue, settings)
+        self.reconciler = Reconciler(store, queue, settings) if reconcile_inline else None
 
     async def serve(self, *, once: bool = False) -> str | None:
         shutdown = asyncio.Event()
@@ -136,11 +146,13 @@ class Scheduler:
 
     async def poll(self, shutdown: asyncio.Event | None = None) -> str | None:
         shutdown = shutdown if shutdown is not None else asyncio.Event()
-        self.reconciler.run()
+        if self.reconciler is not None:
+            self.reconciler.run()
         delivery = self.queue.receive(self.settings.visibility_seconds, self.settings.max_receives)
         if delivery is None:
             # Receiving can move exhausted deliveries to the DLQ.
-            self.reconciler.run()
+            if self.reconciler is not None:
+                self.reconciler.run()
             return None
         try:
             if len(delivery.payload.encode()) > MAX_MESSAGE_BYTES:
@@ -197,19 +209,19 @@ class Scheduler:
             await asyncio.sleep(self.settings.heartbeat_seconds)
             try:
                 renewed = self.store.renew(lease, self.settings.lease_seconds)
-            except sqlite3.Error:
+            except (*TRANSPORT_ERRORS, StateError):
                 renewed = False
             if not renewed:
                 self.store.lease = None
                 stop.set()
-                with suppress(sqlite3.Error):
+                with suppress(*TRANSPORT_ERRORS, StateError):
                     self.store.event(lease.run_id, "lease_lost", detail=str(lease.fence))
                 return
             # Losing queue visibility can cause duplicates. The run lease remains authoritative.
             try:
                 extended = self.queue.extend(delivery.receipt, self.settings.visibility_seconds)
-            except sqlite3.Error:
+            except TRANSPORT_ERRORS:
                 extended = False
             if not extended:
-                with suppress(sqlite3.Error):
+                with suppress(*TRANSPORT_ERRORS, StateError):
                     self.store.event(lease.run_id, "visibility_lost", detail=str(lease.fence))

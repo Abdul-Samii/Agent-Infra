@@ -33,7 +33,7 @@ class Message(Schema):
 
 @dataclass(frozen=True)
 class Delivery:
-    id: int
+    id: int | str
     payload: str
     receipt: str
     count: int

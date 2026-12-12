@@ -5,14 +5,24 @@ import os
 import re
 import sqlite3
 import sys
-from contextlib import closing
+import time
+from contextlib import ExitStack, closing
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from uuid import UUID
 
+from botocore.exceptions import BotoCoreError, ClientError
 from pydantic import ValidationError
 
 from agentinfra.agent.loop import demo
+from agentinfra.aws.clients import AWSSettings
+from agentinfra.aws.runtime import (
+    AWSReconciler,
+    aws_artifacts,
+    aws_queue,
+    aws_state,
+    bootstrap_emulator,
+)
 from agentinfra.config import Scheduling, Settings
 from agentinfra.execution.engine import Worker, submit
 from agentinfra.execution.scheduler import Reconciler, Scheduler
@@ -48,12 +58,20 @@ def main() -> int:
             command.add_argument("--limit", type=int, default=100)
     worker = commands.add_parser("worker")
     worker.add_argument("--once", action="store_true", help="Poll for at most one delivery")
-    commands.add_parser("reconcile")
+    repair = commands.add_parser("reconcile")
+    repair.add_argument("--watch", action="store_true")
+    commands.add_parser("bootstrap-emulator")
     server = commands.add_parser("serve", help="Run the loopback HTTP API")
     server.add_argument("--port", type=int, default=8000)
     args = parser.parse_args()
     if args.command == "events" and not (0 <= args.after < 2**63 and 1 <= args.limit <= 100):
         parser.error("events requires a valid --after and --limit between 1 and 100")
+    if args.command == "demo":
+        return run_demo(args)
+    try:
+        backend = AWSSettings.from_env()
+    except ValidationError:
+        return command_error("invalid_backend_config")
     if args.command == "serve":
         if not 1 <= args.port <= 65535:
             parser.error("--port must be between 1 and 65535")
@@ -62,16 +80,16 @@ def main() -> int:
         from agentinfra.api import create_app
 
         uvicorn.run(
-            create_app(args.data_dir),
-            host="127.0.0.1",
+            create_app(args.data_dir, backend),
+            host="0.0.0.0"
+            if backend.backend == "emulator" and os.getenv("AGENTINFRA_CONTAINER_API") == "1"
+            else "127.0.0.1",
             port=args.port,
             proxy_headers=False,
             access_log=False,
         )
         return 0
-    if args.command != "demo":
-        return durable_command(args)
-    return run_demo(args)
+    return durable_command(args, backend)
 
 
 def request_id(value: str) -> str:
@@ -80,25 +98,56 @@ def request_id(value: str) -> str:
     return value
 
 
-def durable_command(args: argparse.Namespace) -> int:
+def durable_command(args: argparse.Namespace, backend: AWSSettings) -> int:
     read_only = args.command in ("status", "events", "report")
     try:
-        if read_only and not (args.data_dir / "state.sqlite3").is_file():
+        remote = backend.backend != "sqlite"
+        if args.command == "bootstrap-emulator":
+            bootstrap_emulator(backend, Scheduling.from_env())
+            print(json.dumps({"status": "ready"}))
+            return 0
+        if read_only and not remote and not (args.data_dir / "state.sqlite3").is_file():
             raise StateError("unknown_run")
-        with closing(SQLite(args.data_dir, initialize=not read_only)) as store:
+        with ExitStack() as stack:
+            store = stack.enter_context(
+                aws_state(backend)
+                if remote
+                else closing(SQLite(args.data_dir, initialize=not read_only))
+            )
             if args.command == "submit":
                 run_id, created = submit(store, args.fixture, args.request_id, Settings.from_env())
                 output = {"run_id": run_id, "created": created}
             elif args.command in ("worker", "reconcile"):
                 settings = Scheduling.from_env()
-                with closing(LocalQueue(args.data_dir / "queue.sqlite3")) as queue:
-                    if args.command == "worker":
-                        worker = Worker(store, Artifacts(args.data_dir / "artifacts"))
-                        scheduler = Scheduler(store, queue, worker, settings)
-                        run_id = asyncio.run(scheduler.serve(once=args.once))
-                        output = store.status(run_id) if run_id else {"status": "idle"}
-                    else:
-                        output = Reconciler(store, queue, settings).run()
+                queue = stack.enter_context(
+                    aws_queue(backend, reconcile=args.command == "reconcile")
+                    if remote
+                    else closing(LocalQueue(args.data_dir / "queue.sqlite3"))
+                )
+                if args.command == "worker":
+                    artifacts = (
+                        stack.enter_context(aws_artifacts(backend))
+                        if remote
+                        else Artifacts(args.data_dir / "artifacts")
+                    )
+                    worker = Worker(store, artifacts)
+                    scheduler = Scheduler(
+                        store, queue, worker, settings, reconcile_inline=not remote
+                    )
+                    run_id = asyncio.run(scheduler.serve(once=args.once))
+                    output = store.status(run_id) if run_id else {"status": "idle"}
+                else:
+                    reconciler = (
+                        AWSReconciler(store, queue, settings)
+                        if remote
+                        else Reconciler(store, queue, settings)
+                    )
+                    output = reconciler.run()
+                    while args.watch:
+                        if any(output.values()):
+                            print(json.dumps(output), flush=True)
+                        time.sleep(max(0.1, settings.poll_seconds))
+                        output = reconciler.run()
             elif args.command == "status":
                 output = store.status(str(args.run_id))
             elif args.command == "events":
@@ -107,7 +156,11 @@ def durable_command(args: argparse.Namespace) -> int:
                 run = store.get(str(args.run_id))
                 if run["status"] != "SUCCEEDED" or not run["report"]:
                     raise StateError("report_unavailable")
-                artifacts = Artifacts(args.data_dir / "artifacts", initialize=False)
+                artifacts = (
+                    stack.enter_context(aws_artifacts(backend))
+                    if remote
+                    else Artifacts(args.data_dir / "artifacts", initialize=False)
+                )
                 output = Report.model_validate_json(artifacts.get(run["report"])).model_dump()
             print(json.dumps(output))
             return int(args.command == "worker" and output.get("status") == "FAILED")
@@ -119,7 +172,7 @@ def durable_command(args: argparse.Namespace) -> int:
             if args.command in ("submit", "worker", "reconcile")
             else "invalid_state"
         )
-    except (sqlite3.Error, OSError, ToolError):
+    except (sqlite3.Error, OSError, ToolError, ClientError, BotoCoreError):
         return command_error("local_storage_error")
 
 

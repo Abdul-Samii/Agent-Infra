@@ -1,0 +1,67 @@
+name: agentinfra-local
+x-runtime: &runtime
+  image: agentinfra-runtime:local
+  build:
+    context: .
+    target: runtime
+  environment: &environment
+    AGENTINFRA_BACKEND: emulator
+    AGENTINFRA_DYNAMODB_ENDPOINT: https://emulator:9297
+    AGENTINFRA_SQS_ENDPOINT: https://emulator:9297
+    AGENTINFRA_S3_ENDPOINT: https://emulator:9297
+    AGENTINFRA_LEASE_SECONDS: ${AGENTINFRA_LEASE_SECONDS:-30}
+    AGENTINFRA_VISIBILITY_SECONDS: ${AGENTINFRA_VISIBILITY_SECONDS:-45}
+    AGENTINFRA_HEARTBEAT_SECONDS: ${AGENTINFRA_HEARTBEAT_SECONDS:-8}
+    AWS_EC2_METADATA_DISABLED: "true"
+  depends_on:
+    bootstrap:
+      condition: service_completed_successfully
+  networks: [local]
+  read_only: true
+  cap_drop: [ALL]
+
+services:
+  emulator:
+    image: agentinfra-aws-emulator:verified
+    platform: linux/amd64
+    build: infrastructure/emulator
+    command: ["--bind", "0.0.0.0", "--auth", "off", "--telemetry", "off"]
+    ports:
+      - "127.0.0.1:${AGENTINFRA_EMULATOR_PORT:-9297}:9297"
+    networks: [local]
+    mem_limit: 2g
+  bootstrap:
+    <<: *runtime
+    depends_on:
+      emulator:
+        condition: service_started
+    command: ["bootstrap-emulator"]
+  control:
+    <<: *runtime
+    environment:
+      <<: *environment
+      AGENTINFRA_CONTAINER_API: "1"
+    command: ["serve", "--port", "8000"]
+    ports:
+      - "127.0.0.1:${AGENTINFRA_PORT:-8000}:8000"
+  reconciler:
+    <<: *runtime
+    command: ["reconcile", "--watch"]
+  worker-a:
+    <<: *runtime
+    command: ["worker"]
+  worker-b:
+    <<: *runtime
+    command: ["worker"]
+  fault-worker:
+    <<: *runtime
+    profiles: [fault-test]
+    environment:
+      <<: *environment
+      AGENTINFRA_TEST_BOUNDARY: ${AGENTINFRA_TEST_BOUNDARY:-after_effect_commit}
+    image: agentinfra-m3a-test:local
+    build:
+      context: .
+      target: integration
+networks:
+  local: {}
