@@ -108,23 +108,24 @@ class SQLite:
         self.lease: Lease | None = None
         self.db = connect(directory / "state.sqlite3", initialize=initialize)
         if initialize:
-            self.db.executescript(SCHEMA)
-            with self.transaction():
-                for table, columns in SCHEDULER_COLUMNS.items():
-                    present = {
-                        row["name"] for row in self.db.execute(f"PRAGMA table_info({table})")
-                    }
-                    for name, definition in columns.items():
-                        if name not in present:
-                            self.db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
-                self.db.execute(
-                    "CREATE INDEX IF NOT EXISTS dispatch_pending ON dispatch(next_try,run_id) "
-                    "WHERE status='PENDING'"
-                )
-                self.db.execute(
-                    "CREATE INDEX IF NOT EXISTS stale_runs ON runs(repair_after,lease_until,id) "
-                    "WHERE status='RUNNING'"
-                )
+            self._initialize()
+
+    def _initialize(self) -> None:
+        self.db.executescript(SCHEMA)
+        with self.transaction():
+            for table, columns in SCHEDULER_COLUMNS.items():
+                present = {row["name"] for row in self.db.execute(f"PRAGMA table_info({table})")}
+                for name, definition in columns.items():
+                    if name not in present:
+                        self.db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
+            self.db.execute(
+                "CREATE INDEX IF NOT EXISTS dispatch_pending ON dispatch(next_try,run_id) "
+                "WHERE status='PENDING'"
+            )
+            self.db.execute(
+                "CREATE INDEX IF NOT EXISTS stale_runs ON runs(repair_after,lease_until,id) "
+                "WHERE status='RUNNING'"
+            )
 
     def close(self) -> None:
         self.db.close()
