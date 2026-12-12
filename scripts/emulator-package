@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+target="$root/infrastructure/emulator/aws-emulator-x86_64.rpm"
+expected=574a980dec9216453bcc5dfb201c4170e74bd149120d1885d625d8e621e15d31
+verify() { printf '%s  %s\n' "$expected" "$1" | shasum -a 256 -c -; }
+if [[ -f "$target" ]]; then
+  verify "$target"
+  exit
+fi
+temp="$(mktemp "$root/infrastructure/emulator/.package.XXXXXXXX.rpm")"
+trap 'unlink "$temp" 2>/dev/null || true' EXIT
+if (($# == 1)); then
+  cp "$1" "$temp"
+else
+  base=https://downloads.aws.com/aws-emulator/packages/aws-emulator/LTS
+  curl -fLsS --max-time 120 "$base/aws-emulator-1.0.1203.1-1-x86_64.rpm" -o "$temp" ||
+    curl -fLsS --max-time 120 "$base/latest/aws-emulator-x86_64.rpm" -o "$temp"
+fi
+verify "$temp"
+mv "$temp" "$target"

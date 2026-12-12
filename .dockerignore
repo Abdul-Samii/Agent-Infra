@@ -1,0 +1,9 @@
+**
+!Dockerfile
+!pyproject.toml
+!uv.lock
+!README.md
+!agentinfra/
+!agentinfra/**
+!tests/
+!tests/aws_fault_worker.py

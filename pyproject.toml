@@ -6,7 +6,7 @@ build-backend = "hatchling.build"
 name = "agentinfra"
 version = "0.1.0"
 requires-python = ">=3.12,<3.13"
-dependencies = ["pydantic>=2.12,<3", "httpx>=0.28,<1", "fastapi>=0.115,<1", "uvicorn>=0.34,<1"]
+dependencies = ["pydantic>=2.12,<3", "httpx>=0.28,<1", "fastapi>=0.115,<1", "uvicorn>=0.34,<1", "boto3>=1.40,<2"]
 
 [project.scripts]
 agentinfra = "agentinfra.cli:main"
@@ -23,4 +23,4 @@ extend-exclude = [".bootstrap"]
 select = ["E", "F", "I"]
 
 [tool.pytest.ini_options]
-markers = ["integration: local integration", "aws: real AWS", "paid: paid provider"]
+markers = ["integration: local integration", "aws: real AWS", "paid: paid provider", "emulator: requires local AWS Emulator"]

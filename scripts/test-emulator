@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$root"
+project="agentinfra-m3a-test-$$"
+compose=(docker compose --project-name "$project" --profile fault-test)
+export AGENTINFRA_EMULATOR_PORT="${AGENTINFRA_EMULATOR_PORT:-19297}"
+export AGENTINFRA_PORT="${AGENTINFRA_PORT:-18000}"
+export AGENTINFRA_BACKEND=emulator
+export AGENTINFRA_DYNAMODB_ENDPOINT="https://127.0.0.1:$AGENTINFRA_EMULATOR_PORT"
+export AGENTINFRA_SQS_ENDPOINT="$AGENTINFRA_DYNAMODB_ENDPOINT"
+export AGENTINFRA_S3_ENDPOINT="$AGENTINFRA_DYNAMODB_ENDPOINT"
+export AGENTINFRA_LEASE_SECONDS=5 AGENTINFRA_VISIBILITY_SECONDS=6 AGENTINFRA_HEARTBEAT_SECONDS=1
+bin="${AGENTINFRA_BIN:-.venv/bin}"
+cleanup() { "${compose[@]}" down --timeout 5; }
+trap cleanup EXIT
+
+scripts/emulator-package
+"${compose[@]}" config --quiet
+"${compose[@]}" build emulator bootstrap fault-worker
+"${compose[@]}" up -d emulator
+"${compose[@]}" run --rm bootstrap
+"$bin/pytest" -q -m emulator tests/test_aws_adapters.py
+"${compose[@]}" up -d control reconciler fault-worker
+"$bin/python" scripts/verify-emulator-recovery.py "$project" after_effect_commit
+"${compose[@]}" stop worker-a worker-b
+AGENTINFRA_TEST_BOUNDARY=after_artifact_write "${compose[@]}" up -d --force-recreate --no-deps fault-worker
+"$bin/python" scripts/verify-emulator-recovery.py "$project" after_artifact_write

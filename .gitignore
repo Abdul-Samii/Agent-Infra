@@ -29,3 +29,5 @@ out/
 .DS_Store
 .vscode/
 .idea/
+
+/infrastructure/emulator/*.rpm
