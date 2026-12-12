@@ -6,24 +6,65 @@ import time
 from contextlib import closing
 from pathlib import Path
 
-from agentinfra.execution.engine import Worker
+from agentinfra.config import Scheduling
+from agentinfra.execution.engine import DurableMock, Worker
+from agentinfra.execution.scheduler import Scheduler
+from agentinfra.queue.sqlite import LocalQueue
 from agentinfra.storage.artifacts import Artifacts
-from agentinfra.storage.sqlite import SQLite
+from agentinfra.storage.sqlite import SQLite, StateError
+
+
+class ObservedStore(SQLite):
+    def commit_step(self, *args, **kwargs):
+        try:
+            super().commit_step(*args, **kwargs)
+        except StateError as error:
+            if str(error) == "ownership_lost":
+                print("stale_commit_rejected", flush=True)
+            raise
+
+
+class SlowFirstCall(DurableMock):
+    async def complete(self, messages, tools, attempt_id, limits):
+        if len(messages) == 2:
+            print("provider_started", flush=True)
+            await asyncio.sleep(0.6)
+        return await super().complete(messages, tools, attempt_id, limits)
 
 
 def main() -> None:
     directory = Path(sys.argv[1])
     target = sys.argv[2]
     cursor_target = int(sys.argv[3])
+    mode = sys.argv[4] if len(sys.argv) > 4 else "kill"
 
     def failpoint(name: str, cursor: int) -> None:
         if name == target and (cursor_target < 0 or cursor == cursor_target):
             print(f"{name}:{cursor}", flush=True)
-            while True:
-                time.sleep(60)
+            if mode == "release":
+                sys.stdin.readline()
+            else:
+                while True:
+                    time.sleep(60)
 
-    with closing(SQLite(directory)) as store:
-        asyncio.run(Worker(store, Artifacts(directory / "artifacts"), failpoint=failpoint).once())
+    with (
+        closing(ObservedStore(directory)) as store,
+        closing(LocalQueue(directory / "queue.sqlite3")) as queue,
+    ):
+        worker = Worker(
+            store,
+            Artifacts(directory / "artifacts"),
+            failpoint=failpoint,
+            provider=SlowFirstCall() if mode == "graceful" else None,
+        )
+        print("ready", flush=True)
+        if mode == "standby":
+            sys.stdin.readline()
+        asyncio.run(
+            Scheduler(store, queue, worker, Scheduling.from_env()).serve(
+                once=mode not in ("poll", "standby")
+            )
+        )
 
 
 if __name__ == "__main__":

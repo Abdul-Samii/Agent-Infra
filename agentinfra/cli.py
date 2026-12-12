@@ -13,9 +13,11 @@ from uuid import UUID
 from pydantic import ValidationError
 
 from agentinfra.agent.loop import demo
-from agentinfra.config import Settings
+from agentinfra.config import Scheduling, Settings
 from agentinfra.execution.engine import Worker, submit
+from agentinfra.execution.scheduler import Reconciler, Scheduler
 from agentinfra.models import Report
+from agentinfra.queue.sqlite import LocalQueue
 from agentinfra.storage.artifacts import ArtifactError, Artifacts
 from agentinfra.storage.sqlite import SQLite, StateError
 from agentinfra.tools.registry import ToolError
@@ -45,11 +47,28 @@ def main() -> int:
             command.add_argument("--after", type=int, default=0)
             command.add_argument("--limit", type=int, default=100)
     worker = commands.add_parser("worker")
-    worker.add_argument("--once", action="store_true", required=True)
+    worker.add_argument("--once", action="store_true", help="Poll for at most one delivery")
     commands.add_parser("reconcile")
+    server = commands.add_parser("serve", help="Run the loopback HTTP API")
+    server.add_argument("--port", type=int, default=8000)
     args = parser.parse_args()
     if args.command == "events" and not (0 <= args.after < 2**63 and 1 <= args.limit <= 100):
         parser.error("events requires a valid --after and --limit between 1 and 100")
+    if args.command == "serve":
+        if not 1 <= args.port <= 65535:
+            parser.error("--port must be between 1 and 65535")
+        import uvicorn
+
+        from agentinfra.api import create_app
+
+        uvicorn.run(
+            create_app(args.data_dir),
+            host="127.0.0.1",
+            port=args.port,
+            proxy_headers=False,
+            access_log=False,
+        )
+        return 0
     if args.command != "demo":
         return durable_command(args)
     return run_demo(args)
@@ -70,11 +89,16 @@ def durable_command(args: argparse.Namespace) -> int:
             if args.command == "submit":
                 run_id, created = submit(store, args.fixture, args.request_id, Settings.from_env())
                 output = {"run_id": run_id, "created": created}
-            elif args.command == "worker":
-                run_id = asyncio.run(Worker(store, Artifacts(args.data_dir / "artifacts")).once())
-                output = store.status(run_id) if run_id else {"status": "idle"}
-            elif args.command == "reconcile":
-                output = {"reconciled": store.reconcile()}
+            elif args.command in ("worker", "reconcile"):
+                settings = Scheduling.from_env()
+                with closing(LocalQueue(args.data_dir / "queue.sqlite3")) as queue:
+                    if args.command == "worker":
+                        worker = Worker(store, Artifacts(args.data_dir / "artifacts"))
+                        scheduler = Scheduler(store, queue, worker, settings)
+                        run_id = asyncio.run(scheduler.serve(once=args.once))
+                        output = store.status(run_id) if run_id else {"status": "idle"}
+                    else:
+                        output = Reconciler(store, queue, settings).run()
             elif args.command == "status":
                 output = store.status(str(args.run_id))
             elif args.command == "events":
@@ -90,7 +114,11 @@ def durable_command(args: argparse.Namespace) -> int:
     except (StateError, ArtifactError) as error:
         return command_error(str(error))
     except ValidationError:
-        return command_error("invalid_config" if args.command == "submit" else "invalid_state")
+        return command_error(
+            "invalid_config"
+            if args.command in ("submit", "worker", "reconcile")
+            else "invalid_state"
+        )
     except (sqlite3.Error, OSError, ToolError):
         return command_error("local_storage_error")
 

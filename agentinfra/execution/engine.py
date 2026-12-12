@@ -1,7 +1,6 @@
 import asyncio
 import hashlib
 import json
-import time
 from collections.abc import Callable
 from uuid import UUID
 
@@ -169,20 +168,16 @@ class Worker:
         if self.failpoint is not None:
             self.failpoint(name, cursor)
 
-    async def once(self) -> str | None:
-        with self.store.worker_lock():
-            run_id = self.store.next_run()
-            if run_id is None:
-                return None
-            try:
-                await self.run(run_id)
-            except (ArtifactError, StateError) as error:
+    async def execute(self, run_id: str, stop: asyncio.Event) -> None:
+        try:
+            await self.run(run_id, stop)
+        except (ArtifactError, StateError) as error:
+            if str(error) != "ownership_lost":
                 self.store.finish(run_id, self.store.get(run_id)["cursor"], str(error))
-            except (ValidationError, OSError, ToolError, RecursionError):
-                self.store.finish(run_id, self.store.get(run_id)["cursor"], "invalid_state")
-            return run_id
+        except (ValidationError, OSError, ToolError, RecursionError):
+            self.store.finish(run_id, self.store.get(run_id)["cursor"], "invalid_state")
 
-    async def run(self, run_id: str) -> None:
+    async def run(self, run_id: str, stop: asyncio.Event) -> None:
         row = self.store.get(run_id)
         if (
             row["version"] != VERSION
@@ -201,9 +196,12 @@ class Worker:
             raise StateError("incompatible_workload")
         registry = Registry(fixture, settings.max_bytes)
         clock = asyncio.get_running_loop().time
-        deadline = clock() + max(0, row["deadline"] - time.time())
+        deadline = clock() + max(0, row["deadline"] - self.store.clock())
         while True:
-            remaining = min(deadline - clock(), row["deadline"] - time.time())
+            await asyncio.sleep(0)
+            if stop.is_set():
+                return
+            remaining = min(deadline - clock(), row["deadline"] - self.store.clock())
             if remaining <= 0:
                 raise StateError("deadline")
             cursor = row["cursor"]

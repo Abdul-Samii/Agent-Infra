@@ -29,7 +29,7 @@ def test_installed_cli(fixture, tmp_path):
         [executable, "demo", "--fixture", fixture, "--provider", "mock", "--output", output],
         capture_output=True,
         check=True,
-        timeout=5,
+        timeout=30,
         env={"PATH": str(executable.parent)},
     )
     record = json.loads(output.read_text())

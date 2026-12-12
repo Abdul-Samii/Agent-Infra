@@ -1,4 +1,3 @@
-from contextlib import AbstractContextManager
 from typing import Any, Protocol
 
 Record = dict[str, Any]
@@ -10,6 +9,8 @@ class ArtifactStore(Protocol):
 
 
 class StateStore(Protocol):
+    def clock(self) -> float: ...
+
     def submit(
         self,
         key_hash: str,
@@ -20,8 +21,6 @@ class StateStore(Protocol):
         duration: float,
     ) -> tuple[str, bool]: ...
 
-    def worker_lock(self) -> AbstractContextManager[None]: ...
-    def next_run(self) -> str | None: ...
     def get(self, run_id: str) -> Record: ...
     def steps(self, run_id: str) -> list[Record]: ...
 
