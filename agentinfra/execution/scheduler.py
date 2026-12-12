@@ -196,7 +196,11 @@ class Scheduler:
             if self.queue.acknowledge(delivery.receipt):
                 self.store.event(run_id, "message_acked", row["cursor"])
         elif shutdown.is_set() and self.store.release(claim.lease):
-            self.queue.defer(delivery.receipt, 0)
+            released = self.store.get(run_id)
+            if released["status"] in (*TERMINAL, "PAUSED"):
+                self.queue.acknowledge(delivery.receipt)
+            else:
+                self.queue.defer(delivery.receipt, 0)
         return run_id
 
     @staticmethod

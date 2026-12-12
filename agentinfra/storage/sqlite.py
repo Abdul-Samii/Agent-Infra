@@ -7,6 +7,14 @@ from pathlib import Path
 from uuid import uuid4
 
 from agentinfra.storage.leases import TERMINAL, Claim, Lease
+from agentinfra.storage.lifecycle import (
+    Action,
+    StateError,
+    check_budget,
+    control_result,
+    pending_status,
+    transition,
+)
 from agentinfra.storage.local import connect, transaction
 from agentinfra.storage.protocols import Record
 
@@ -46,6 +54,10 @@ CREATE TABLE IF NOT EXISTS effects (
 CREATE TABLE IF NOT EXISTS effect_counts (
     run_id TEXT PRIMARY KEY REFERENCES runs(id), value INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS resume_requests (
+    run_id TEXT NOT NULL REFERENCES runs(id), request_key TEXT NOT NULL,
+    generation INTEGER NOT NULL, PRIMARY KEY(run_id,request_key)
+);
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), time TEXT NOT NULL,
     kind TEXT NOT NULL, cursor INTEGER NOT NULL, detail TEXT
@@ -61,6 +73,15 @@ SCHEDULER_COLUMNS = {
         "owner": "TEXT",
         "lease_until": "REAL",
         "repair_after": "REAL NOT NULL DEFAULT 0",
+        "control_intent": "TEXT NOT NULL DEFAULT 'NONE'",
+        "replay_of": "TEXT",
+        "takeovers": "INTEGER",
+    },
+    "events": {
+        "version": "INTEGER",
+        "fence": "INTEGER",
+        "generation": "INTEGER",
+        "worker_id": "TEXT",
     },
     "dispatch": {
         "attempts": "INTEGER NOT NULL DEFAULT 0",
@@ -68,10 +89,6 @@ SCHEDULER_COLUMNS = {
         "last_error": "TEXT",
     },
 }
-
-
-class StateError(ValueError):
-    pass
 
 
 def now_iso() -> str:
@@ -127,8 +144,9 @@ class SQLite:
 
     def event(self, run_id: str, kind: str, cursor: int = 0, detail: str | None = None) -> None:
         self.db.execute(
-            "INSERT INTO events(run_id,time,kind,cursor,detail) VALUES (?,?,?,?,?)",
-            (run_id, now_iso(), kind, cursor, detail),
+            """INSERT INTO events(run_id,time,kind,cursor,detail,version,fence,generation,worker_id)
+               SELECT id,?,?,?,?,version,fence,generation,owner FROM runs WHERE id=?""",
+            (now_iso(), kind, cursor, detail, run_id),
         )
 
     def get(self, run_id: str) -> Record:
@@ -145,6 +163,8 @@ class SQLite:
         digest: str,
         config: str,
         duration: float,
+        *,
+        replay_of: str | None = None,
     ) -> tuple[str, bool]:
         with self.transaction():
             existing = self.db.execute(
@@ -158,14 +178,86 @@ class SQLite:
             run_id = str(uuid4())
             self.db.execute(
                 """INSERT INTO runs(id,version,fixture,digest,config,provider,model,status,
-                   created_at,deadline) VALUES (?,?,?,?,?, 'mock','fixture-v1','QUEUED',?,?)""",
-                (run_id, VERSION, fixture, digest, config, now_iso(), self.clock() + duration),
+                   created_at,deadline,replay_of)
+                   VALUES (?,?,?,?,?, 'mock','fixture-v1','QUEUED',?,?,?)""",
+                (
+                    run_id,
+                    VERSION,
+                    fixture,
+                    digest,
+                    config,
+                    now_iso(),
+                    self.clock() + duration,
+                    replay_of,
+                ),
             )
             self.db.execute("INSERT INTO requests VALUES (?,?,?)", (key_hash, input_hash, run_id))
             self.db.execute("INSERT INTO dispatch(run_id,generation) VALUES (?,1)", (run_id,))
             self.event(run_id, "run_created")
             self.event(run_id, "dispatch_pending")
             return run_id, True
+
+    def _apply_control(self, row: Record, target: str) -> None:
+        run_id = row["id"]
+        self._mark_ambiguous(run_id, "worker_lost")
+        self.db.execute(
+            """UPDATE runs SET status=?,control_intent='NONE',owner=NULL,lease_until=NULL,
+                   reason=?,pending_model=CASE WHEN ?='CANCELED' THEN NULL ELSE pending_model END
+               WHERE id=?""",
+            (target, "canceled" if target == "CANCELED" else None, target, run_id),
+        )
+        self.event(run_id, target.lower(), row["cursor"])
+
+    def control(self, run_id: str, action: Action, request_key: str | None = None) -> Record:
+        with self.transaction():
+            row = self.get(run_id)
+            generation = row["generation"]
+            if action == "resume":
+                if request_key is None:
+                    raise StateError("resume_key_required")
+                existing = self.db.execute(
+                    "SELECT generation FROM resume_requests WHERE run_id=? AND request_key=?",
+                    (run_id, request_key),
+                ).fetchone()
+                if existing:
+                    return control_result(run_id, "QUEUED", "NONE", existing["generation"], False)
+            outcome = transition(row, action, self.clock())
+            if outcome is None:
+                return control_result(
+                    run_id, row["status"], row["control_intent"], generation, False
+                )
+            status, intent = outcome
+            if action == "resume":
+                generation += 1
+                self.db.execute(
+                    "UPDATE runs SET status='QUEUED',generation=?,repair_after=0 WHERE id=?",
+                    (generation, run_id),
+                )
+                self.db.execute(
+                    "INSERT INTO dispatch(run_id,generation) VALUES (?,?)",
+                    (run_id, generation),
+                )
+                self.db.execute(
+                    "INSERT INTO resume_requests VALUES (?,?,?)",
+                    (run_id, request_key, generation),
+                )
+                self.event(run_id, "resumed", row["cursor"])
+                self.event(run_id, "dispatch_pending", row["cursor"])
+            elif intent != "NONE":
+                self.db.execute("UPDATE runs SET control_intent=? WHERE id=?", (intent, run_id))
+                self.event(run_id, action + "_requested", row["cursor"])
+            else:
+                self._apply_control(row, status)
+            return control_result(run_id, status, intent, generation, True)
+
+    def control_boundary(self, run_id: str, cursor: int) -> bool:
+        with self.transaction():
+            row = self._current(run_id, cursor, check_deadline=False)
+            status = pending_status(row)
+            if status is None:
+                return False
+            self._apply_control(row, status)
+            return True
 
     def claim(
         self,
@@ -184,7 +276,14 @@ class SQLite:
             now = self.clock()
             if row["owner"] is not None and row["lease_until"] > now:
                 return Claim("busy", remaining=row["lease_until"] - now)
-            if row["deadline"] <= now or row["fence"] > max_takeovers:
+            if target := pending_status(dict(row)):
+                self._apply_control(dict(row), target)
+                return Claim("obsolete")
+            takeovers = row["takeovers"]
+            if takeovers is None:
+                takeovers = max(0, row["fence"] - 1)
+            interrupted = row["status"] == "RUNNING"
+            if row["deadline"] <= now or (interrupted and takeovers >= max_takeovers):
                 reason = "deadline" if row["deadline"] <= now else "takeover_limit"
                 self._fail_unowned(row, reason)
                 return Claim("failed")
@@ -193,9 +292,10 @@ class SQLite:
                 self.event(run_id, "worker_interrupted", row["cursor"], str(updated))
             fence = row["fence"] + 1
             self.db.execute(
-                """UPDATE runs SET status='RUNNING',owner=?,fence=?,lease_until=?,repair_after=0
+                """UPDATE runs SET status='RUNNING',owner=?,fence=?,lease_until=?,repair_after=0,
+                       takeovers=?
                    WHERE id=?""",
-                (owner, fence, now + seconds, run_id),
+                (owner, fence, now + seconds, takeovers + int(interrupted), run_id),
             )
             self.event(run_id, "lease_acquired", row["cursor"], f"{owner}:{fence}")
             if row["status"] == "RUNNING":
@@ -227,6 +327,9 @@ class SQLite:
             row = self.get(lease.run_id)
             if not self._owns(row, lease):
                 return False
+            if target := pending_status(row):
+                self._apply_control(row, target)
+                return True
             self._mark_ambiguous(lease.run_id, "worker_shutdown")
             self.db.execute(
                 "UPDATE runs SET status='QUEUED',owner=NULL,lease_until=NULL WHERE id=?",
@@ -346,7 +449,10 @@ class SQLite:
             ).fetchone()
             if dispatch is None or dispatch["status"] != dispatch_status:
                 return False
-            self._fail_unowned(row, reason)
+            if target := pending_status(row):
+                self._apply_control(row, target)
+            else:
+                self._fail_unowned(row, reason)
             return True
 
     def _fail_unowned(self, row: Record, reason: str) -> None:
@@ -392,11 +498,13 @@ class SQLite:
         finally:
             self.db.execute("ROLLBACK")
         run.pop("config")
+        run.setdefault("control_intent", "NONE")
         return {
             **run,
             **counts,
             "generation": generation,
             "effect_count": count[0] if count else 0,
+            "known_cost_usd": 0,
             "known_usage": None,
         }
 
@@ -431,6 +539,8 @@ class SQLite:
     ) -> tuple[str, int]:
         with self.transaction():
             row = self._current(run_id, cursor)
+            if pending_status(row):
+                raise StateError("control_pending")
             if row["model_attempts"] >= max_calls:
                 raise StateError("model_limit")
             previous = self.db.execute(
@@ -440,6 +550,14 @@ class SQLite:
             ).fetchall()
             if len(previous) > max_retries:
                 raise StateError(previous[0]["reason"] or "retry_limit")
+            config = json.loads(row["config"])
+            if config.get("max_total_input_units") or config.get("max_total_output_units"):
+                totals = self.db.execute(
+                    "SELECT coalesce(sum(input_bound),0),coalesce(sum(output_bound),0) "
+                    "FROM attempts WHERE run_id=?",
+                    (run_id,),
+                ).fetchone()
+                check_budget(config, totals[0] + input_bound, totals[1] + output_bound)
             ordinal = row["model_attempts"] + 1
             attempt_id = str(uuid4())
             self.db.execute(
@@ -489,6 +607,8 @@ class SQLite:
     def reserve_tool(self, run_id: str, cursor: int, maximum: int) -> None:
         with self.transaction():
             row = self._current(run_id, cursor)
+            if pending_status(row):
+                raise StateError("control_pending")
             if row["tool_attempts"] >= maximum:
                 raise StateError("tool_limit")
             self.db.execute("UPDATE runs SET tool_attempts=tool_attempts+1 WHERE id=?", (run_id,))
@@ -572,7 +692,12 @@ class SQLite:
         input_hash: str | None = None,
     ) -> None:
         with self.transaction():
-            self._current(run_id, cursor, check_deadline=artifact is not None)
+            row = self._current(run_id, cursor, check_deadline=False)
+            if target := pending_status(row):
+                self._apply_control(row, target)
+                return
+            if artifact is not None and self.clock() >= row["deadline"]:
+                raise StateError("deadline")
             self.db.execute(
                 """UPDATE attempts SET status='AMBIGUOUS',reason=? WHERE run_id=?
                    AND status='RESERVED'""",

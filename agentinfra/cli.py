@@ -24,11 +24,12 @@ from agentinfra.aws.runtime import (
     bootstrap_emulator,
 )
 from agentinfra.config import Scheduling, Settings
-from agentinfra.execution.engine import Worker, submit
+from agentinfra.execution.engine import Worker, digest, replay_dead_letter, submit
 from agentinfra.execution.scheduler import Reconciler, Scheduler
 from agentinfra.models import Report
 from agentinfra.queue.sqlite import LocalQueue
 from agentinfra.storage.artifacts import ArtifactError, Artifacts
+from agentinfra.storage.lifecycle import ACTIONS
 from agentinfra.storage.sqlite import SQLite, StateError
 from agentinfra.tools.registry import ToolError
 
@@ -56,6 +57,11 @@ def main() -> int:
         if name == "events":
             command.add_argument("--after", type=int, default=0)
             command.add_argument("--limit", type=int, default=100)
+    for name in (*ACTIONS, "replay-dlq"):
+        command = commands.add_parser(name)
+        command.add_argument("run_id", type=UUID)
+        if name == "resume":
+            command.add_argument("--request-id", required=True, type=request_id)
     worker = commands.add_parser("worker")
     worker.add_argument("--once", action="store_true", help="Poll for at most one delivery")
     repair = commands.add_parser("reconcile")
@@ -116,6 +122,12 @@ def durable_command(args: argparse.Namespace, backend: AWSSettings) -> int:
             )
             if args.command == "submit":
                 run_id, created = submit(store, args.fixture, args.request_id, Settings.from_env())
+                output = {"run_id": run_id, "created": created}
+            elif args.command in ACTIONS:
+                key = digest(args.request_id.encode()) if args.command == "resume" else None
+                output = store.control(str(args.run_id), args.command, key)
+            elif args.command == "replay-dlq":
+                run_id, created = replay_dead_letter(store, str(args.run_id))
                 output = {"run_id": run_id, "created": created}
             elif args.command in ("worker", "reconcile"):
                 settings = Scheduling.from_env()

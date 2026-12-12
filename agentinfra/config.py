@@ -25,6 +25,8 @@ class Settings(EnvironmentSettings):
     max_bytes: Annotated[int, Field(ge=256, le=65536)] = 65536
     max_retries: Annotated[int, Field(ge=0, le=5)] = 2
     max_output_tokens: Annotated[int, Field(ge=1, le=4096)] = 1024
+    max_total_input_units: Annotated[int, Field(ge=1, le=3145728)] | None = None
+    max_total_output_units: Annotated[int, Field(ge=1, le=196608)] | None = None
     model_id: (
         Annotated[str, Field(min_length=1, max_length=128, pattern=r"^[a-zA-Z0-9._:-]+$")] | None
     ) = None

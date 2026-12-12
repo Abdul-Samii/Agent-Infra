@@ -63,7 +63,7 @@ def submit(
     store: StateStore, fixture: Fixture, request_id: str, settings: Settings
 ) -> tuple[str, bool]:
     # The M0 Responses model setting is unused by this offline workload.
-    config = settings.model_dump(exclude={"model_id"})
+    config = settings.model_dump(exclude={"model_id"}, exclude_none=True)
     source = workload_digest(Registry(fixture, 65536))
     input_hash = digest(canonical([fixture, source, config, "mock", WORKLOAD]))
     return store.submit(
@@ -73,6 +73,29 @@ def submit(
         source,
         canonical(config).decode(),
         settings.run_seconds,
+    )
+
+
+def replay_dead_letter(store: StateStore, run_id: str) -> tuple[str, bool]:
+    row = store.get(run_id)
+    if (
+        row["status"] != "FAILED"
+        or row["reason"] != "delivery_exhausted"
+        or row.get("replay_of") is not None
+        or row["version"] != VERSION
+        or row["provider"] != "mock"
+        or row["model"] != WORKLOAD
+    ):
+        raise StateError("replay_conflict")
+    settings = Settings.model_validate_json(row["config"])
+    return store.submit(
+        digest(f"DLQ:{run_id}".encode()),
+        digest(canonical([row["fixture"], row["digest"], row["config"], run_id])),
+        row["fixture"],
+        row["digest"],
+        row["config"],
+        settings.run_seconds,
+        replay_of=run_id,
     )
 
 
@@ -172,7 +195,9 @@ class Worker:
         try:
             await self.run(run_id, stop)
         except (ArtifactError, StateError) as error:
-            if str(error) != "ownership_lost":
+            if str(error) == "control_pending":
+                self.store.control_boundary(run_id, self.store.get(run_id)["cursor"])
+            elif str(error) != "ownership_lost":
                 self.store.finish(run_id, self.store.get(run_id)["cursor"], str(error))
         except (ValidationError, OSError, ToolError, RecursionError):
             self.store.finish(run_id, self.store.get(run_id)["cursor"], "invalid_state")
@@ -201,6 +226,12 @@ class Worker:
             await asyncio.sleep(0)
             if stop.is_set():
                 return
+            row = self.store.get(run_id)
+            if row.get("control_intent", "NONE") != "NONE" and self.store.control_boundary(
+                run_id,
+                row["cursor"],
+            ):
+                return
             remaining = min(deadline - clock(), row["deadline"] - self.store.clock())
             if remaining <= 0:
                 raise StateError("deadline")
@@ -227,7 +258,6 @@ class Worker:
                 self.tool(run_id, cursor, selected, index, model_cursor, registry, settings)
             else:
                 await self.model(run_id, row, messages, ids, settings, remaining)
-            row = self.store.get(run_id)
 
     async def model(
         self,
@@ -250,6 +280,10 @@ class Worker:
             settings.max_bytes,
             settings.max_output_tokens,
         )
+        remaining = min(remaining, row["deadline"] - self.store.clock())
+        if remaining <= 0:
+            self.store.set_attempt_failure(run_id, cursor, attempt_id, "deadline", False)
+            raise StateError("deadline")
         limits = Limits(
             seconds=min(remaining, settings.provider_seconds),
             max_bytes=settings.max_bytes,

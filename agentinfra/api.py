@@ -15,9 +15,10 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from agentinfra.aws.clients import AWSSettings
 from agentinfra.aws.runtime import aws_artifacts, aws_state
 from agentinfra.config import Settings
-from agentinfra.execution.engine import submit
+from agentinfra.execution.engine import digest, submit
 from agentinfra.models import Fixture, Report, Schema, Token
 from agentinfra.storage.artifacts import ArtifactError, Artifacts
+from agentinfra.storage.lifecycle import Action
 from agentinfra.storage.sqlite import SQLite, StateError
 from agentinfra.tools.registry import ToolError
 
@@ -67,11 +68,7 @@ def create_app(directory: Path, settings: AWSSettings | None = None) -> FastAPI:
             {"run_id": run_id, "created": created}, status_code=201 if created else 200
         )
 
-    @app.post("/runs")
-    async def submit_run(
-        request: Request,
-        request_id: Annotated[Token, Header(alias="Idempotency-Key")],
-    ) -> JSONResponse:
+    async def bounded_body(request: Request) -> bytes:
         content_length = request.headers.get("content-length")
         if content_length is not None:
             try:
@@ -85,11 +82,39 @@ def create_app(directory: Path, settings: AWSSettings | None = None) -> FastAPI:
             if len(body) + len(part) > BODY_LIMIT:
                 raise HTTPException(413, "body_limit")
             body.extend(part)
+        return bytes(body)
+
+    @app.post("/runs")
+    async def submit_run(
+        request: Request,
+        request_id: Annotated[Token, Header(alias="Idempotency-Key")],
+    ) -> JSONResponse:
+        body = await bounded_body(request)
         try:
             payload = Submission.model_validate_json(body)
         except ValidationError:
             raise HTTPException(422, "invalid_request") from None
         return await run_in_threadpool(create_run, payload, request_id)
+
+    def change_run(run_id: str, action: Action, request_key: str | None) -> JSONResponse:
+        if not emulated and not (directory / "state.sqlite3").is_file():
+            raise StateError("unknown_run")
+        with aws_state(settings) if emulated else closing(SQLite(directory)) as store:
+            result = store.control(run_id, action, request_key)
+        code = 202 if result["changed"] else 200
+        return JSONResponse(result, status_code=code)
+
+    @app.post("/runs/{run_id}/{action}")
+    async def control_run(
+        run_id: UUID,
+        action: Action,
+        request: Request,
+        request_id: Annotated[Token | None, Header(alias="Idempotency-Key")] = None,
+    ) -> JSONResponse:
+        if await bounded_body(request) or (action == "resume" and request_id is None):
+            raise HTTPException(422, "invalid_request")
+        key = digest(request_id.encode()) if request_id is not None else None
+        return await run_in_threadpool(change_run, str(run_id), action, key)
 
     @app.get("/runs/{run_id}")
     def status(run_id: UUID) -> dict:

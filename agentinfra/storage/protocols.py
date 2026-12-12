@@ -19,10 +19,13 @@ class StateStore(Protocol):
         digest: str,
         config: str,
         duration: float,
+        *,
+        replay_of: str | None = None,
     ) -> tuple[str, bool]: ...
 
     def get(self, run_id: str) -> Record: ...
     def steps(self, run_id: str) -> list[Record]: ...
+    def control_boundary(self, run_id: str, cursor: int) -> bool: ...
 
     def reserve_model(
         self,

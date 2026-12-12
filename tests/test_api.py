@@ -95,3 +95,35 @@ async def test_api_rejects_malformed_and_oversized_requests(client, tmp_path):
     assert (await client.post("/runs", content=parts(), headers=headers)).status_code == 413
     assert (await client.get("/", headers={"Host": "example.org"})).status_code == 400
     assert not (tmp_path / "state.sqlite3").exists()
+
+
+async def test_lifecycle_routes_enforce_resume_key_and_terminal_conflicts(client):
+    response = await client.post(
+        "/runs",
+        json={"fixture": "safe"},
+        headers={"Idempotency-Key": "lifecycle"},
+    )
+    path = "/runs/" + response.json()["run_id"]
+    assert (await client.post(path + "/pause")).status_code == 202
+    assert (await client.post(path + "/pause")).status_code == 200
+    assert (await client.post(path + "/resume")).status_code == 422
+    headers = {"Idempotency-Key": "private-resume-key"}
+    resume = await client.post(path + "/resume", headers=headers)
+    assert resume.status_code == 202 and resume.json()["generation"] == 2
+    retry = await client.post(path + "/resume", headers=headers)
+    assert retry.status_code == 200 and retry.json()["generation"] == 2
+    assert (await client.post(path + "/cancel", content=b"unexpected")).status_code == 422
+    assert (await client.post(path + "/cancel")).status_code == 202
+    assert (await client.post(path + "/pause")).status_code == 409
+    assert (await client.post(f"/runs/{uuid4()}/cancel")).status_code == 404
+    assert (await client.get(path)).json()["status"] == "CANCELED"
+    events = await client.get(path + "/events")
+    assert "private-resume-key" not in events.text
+    assert [event["kind"] for event in events.json()] == [
+        "run_created",
+        "dispatch_pending",
+        "paused",
+        "resumed",
+        "dispatch_pending",
+        "canceled",
+    ]

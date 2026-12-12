@@ -32,6 +32,13 @@ class SlowFirstCall(DurableMock):
         return await super().complete(messages, tools, attempt_id, limits)
 
 
+class BatchMock(DurableMock):
+    async def complete(self, messages, tools, attempt_id, limits):
+        if len(messages) == 2:
+            await asyncio.sleep(0.15)
+        return await super().complete(messages, tools, attempt_id, limits)
+
+
 def main() -> None:
     directory = Path(sys.argv[1])
     target = sys.argv[2]
@@ -55,14 +62,14 @@ def main() -> None:
             store,
             Artifacts(directory / "artifacts"),
             failpoint=failpoint,
-            provider=SlowFirstCall() if mode == "graceful" else None,
+            provider={"graceful": SlowFirstCall, "batch": BatchMock}.get(mode, DurableMock)(),
         )
         print("ready", flush=True)
-        if mode == "standby":
+        if mode in ("standby", "batch"):
             sys.stdin.readline()
         asyncio.run(
             Scheduler(store, queue, worker, Scheduling.from_env()).serve(
-                once=mode not in ("poll", "standby")
+                once=mode not in ("poll", "standby", "batch")
             )
         )
 
