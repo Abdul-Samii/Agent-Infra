@@ -1,7 +1,8 @@
 # Release review
 
-The candidate is a local prototype. AWS deployment and live-model validation
-are separate approval gates. Keep drafts and detailed execution evidence local.
+The candidate is a local prototype with a verified AWS sandbox recovery
+drill. The AWS comparison matrix and live-model evaluation remain open. Keep
+drafts and detailed execution evidence local.
 
 1. In a clean checkout, install the locked environment with
    `uv sync --locked --python 3.12`. Run `make lint test demo-local`.

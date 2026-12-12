@@ -24,6 +24,26 @@ contains aggregate measurements generated from the private trial records.
 [Reproduce and verify the matrix](../experiments/README.md) to generate fresh
 observations for your machine.
 
+## AWS sandbox validation
+
+The Paris sandbox ran one successful mock smoke audit on ECS Fargate with
+DynamoDB, SQS, and S3. In the first interruption drill, the 120-second run
+deadline expired before the 330-second lease allowed takeover. The run failed
+at cursor 1 with one committed effect.
+
+A retry used a 600-second per-run deadline. ECS StopTask terminated the
+instrumented worker after the effect committed. ECS recorded exit code 137.
+A regular worker acquired fence 2, preserved the committed step, and completed
+all 12 steps with one committed effect. Its S3 report matched the smoke
+audit report. The first resumed commit was 83.6 seconds after ECS recorded the
+original task as stopped, including the remaining lease wait.
+
+These observations cover two interruption attempts on a synthetic fixture.
+The AWS comparison matrix and live-model evaluation remain open. No paid
+model calls ran. Billing was not checked. The sandbox was torn down and AWS
+inventory checks confirmed there were no active project workers or managed
+runtime resources.
+
 ## Runtime scope
 
 Use `agentinfra timeline RUN_ID` to see the run checkpoint, ownership changes,
