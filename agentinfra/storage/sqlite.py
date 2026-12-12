@@ -1,13 +1,13 @@
-import fcntl
 import json
-import sqlite3
 import time
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
+from agentinfra.storage.leases import TERMINAL, Claim, Lease
+from agentinfra.storage.local import connect, transaction
 from agentinfra.storage.protocols import Record
 
 VERSION = 1
@@ -53,6 +53,23 @@ CREATE TABLE IF NOT EXISTS events (
 """
 
 
+# M1 databases contain the original columns and pending dispatch records.
+SCHEDULER_COLUMNS = {
+    "runs": {
+        "generation": "INTEGER NOT NULL DEFAULT 1",
+        "fence": "INTEGER NOT NULL DEFAULT 0",
+        "owner": "TEXT",
+        "lease_until": "REAL",
+        "repair_after": "REAL NOT NULL DEFAULT 0",
+    },
+    "dispatch": {
+        "attempts": "INTEGER NOT NULL DEFAULT 0",
+        "next_try": "REAL NOT NULL DEFAULT 0",
+        "last_error": "TEXT",
+    },
+}
+
+
 class StateError(ValueError):
     pass
 
@@ -62,49 +79,51 @@ def now_iso() -> str:
 
 
 class SQLite:
-    def __init__(self, directory: Path, *, initialize: bool = True):
+    def __init__(
+        self,
+        directory: Path,
+        *,
+        initialize: bool = True,
+        clock: Callable[[], float] = time.time,
+    ):
         self.directory = directory
-        db = directory / "state.sqlite3"
+        self.clock = clock
+        self.lease: Lease | None = None
+        self.db = connect(directory / "state.sqlite3", initialize=initialize)
         if initialize:
-            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-            self.db = sqlite3.connect(db, timeout=5, isolation_level=None)
-        else:
-            self.db = sqlite3.connect(
-                db.resolve().as_uri() + "?mode=ro",
-                uri=True,
-                timeout=5,
-                isolation_level=None,
-            )
-        self.db.row_factory = sqlite3.Row
-        self.db.execute("PRAGMA foreign_keys = ON")
-        self.db.execute("PRAGMA busy_timeout = 5000")
-        if initialize:
-            self.db.execute("PRAGMA journal_mode = WAL")
-            self.db.execute("PRAGMA synchronous = FULL")
             self.db.executescript(SCHEMA)
+            with self.transaction():
+                for table, columns in SCHEDULER_COLUMNS.items():
+                    present = {
+                        row["name"] for row in self.db.execute(f"PRAGMA table_info({table})")
+                    }
+                    for name, definition in columns.items():
+                        if name not in present:
+                            self.db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
+                self.db.execute(
+                    "CREATE INDEX IF NOT EXISTS dispatch_pending ON dispatch(next_try,run_id) "
+                    "WHERE status='PENDING'"
+                )
+                self.db.execute(
+                    "CREATE INDEX IF NOT EXISTS stale_runs ON runs(repair_after,lease_until,id) "
+                    "WHERE status='RUNNING'"
+                )
 
     def close(self) -> None:
         self.db.close()
 
-    @contextmanager
-    def transaction(self) -> Iterator[None]:
-        self.db.execute("BEGIN IMMEDIATE")
-        try:
-            yield
-            self.db.execute("COMMIT")
-        except BaseException:
-            if self.db.in_transaction:
-                self.db.execute("ROLLBACK")
-            raise
+    def transaction(self) -> AbstractContextManager[None]:
+        return transaction(self.db)
 
     @contextmanager
-    def worker_lock(self) -> Iterator[None]:
-        with (self.directory / "worker.lock").open("ab") as lock:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                raise StateError("worker_busy") from None
+    def owned(self, lease: Lease) -> Iterator[None]:
+        if self.lease is not None:
+            raise StateError("worker_already_assigned")
+        self.lease = lease
+        try:
             yield
+        finally:
+            self.lease = None
 
     def event(self, run_id: str, kind: str, cursor: int = 0, detail: str | None = None) -> None:
         self.db.execute(
@@ -140,7 +159,7 @@ class SQLite:
             self.db.execute(
                 """INSERT INTO runs(id,version,fixture,digest,config,provider,model,status,
                    created_at,deadline) VALUES (?,?,?,?,?, 'mock','fixture-v1','QUEUED',?,?)""",
-                (run_id, VERSION, fixture, digest, config, now_iso(), time.time() + duration),
+                (run_id, VERSION, fixture, digest, config, now_iso(), self.clock() + duration),
             )
             self.db.execute("INSERT INTO requests VALUES (?,?,?)", (key_hash, input_hash, run_id))
             self.db.execute("INSERT INTO dispatch(run_id,generation) VALUES (?,1)", (run_id,))
@@ -148,41 +167,196 @@ class SQLite:
             self.event(run_id, "dispatch_pending")
             return run_id, True
 
-    def next_run(self) -> str | None:
+    def claim(
+        self,
+        run_id: str,
+        generation: int,
+        owner: str,
+        seconds: float,
+        max_takeovers: int,
+    ) -> Claim:
         with self.transaction():
-            row = self.db.execute(
-                """SELECT r.id, r.status, r.cursor FROM runs r JOIN dispatch d ON d.run_id = r.id
-                   WHERE r.status IN ('QUEUED','RUNNING') AND d.status='PENDING'
-                   ORDER BY r.status = 'RUNNING' DESC, r.created_at, r.id LIMIT 1"""
-            ).fetchone()
+            row = self.db.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
             if row is None:
-                return None
-            run_id = row["id"]
-            self._recover(row)
-            self.db.execute("UPDATE runs SET status='RUNNING' WHERE id=?", (run_id,))
-            self.event(run_id, "worker_started", row["cursor"])
-            return run_id
+                return Claim("missing")
+            if row["generation"] != generation or row["status"] in (*TERMINAL, "PAUSED"):
+                return Claim("obsolete")
+            now = self.clock()
+            if row["owner"] is not None and row["lease_until"] > now:
+                return Claim("busy", remaining=row["lease_until"] - now)
+            if row["deadline"] <= now or row["fence"] > max_takeovers:
+                reason = "deadline" if row["deadline"] <= now else "takeover_limit"
+                self._fail_unowned(row, reason)
+                return Claim("failed")
+            if row["status"] == "RUNNING":
+                updated = self._mark_ambiguous(run_id, "worker_lost")
+                self.event(run_id, "worker_interrupted", row["cursor"], str(updated))
+            fence = row["fence"] + 1
+            self.db.execute(
+                """UPDATE runs SET status='RUNNING',owner=?,fence=?,lease_until=?,repair_after=0
+                   WHERE id=?""",
+                (owner, fence, now + seconds, run_id),
+            )
+            self.event(run_id, "lease_acquired", row["cursor"], f"{owner}:{fence}")
+            if row["status"] == "RUNNING":
+                self.event(run_id, "takeover", row["cursor"], str(fence))
+            return Claim("acquired", Lease(run_id, generation, owner, fence))
 
-    def _recover(self, row: sqlite3.Row) -> None:
-        if row["status"] == "RUNNING":
-            updated = self.db.execute(
-                """UPDATE attempts SET status='AMBIGUOUS', reason='worker_lost'
-                   WHERE run_id=? AND status='RESERVED'""",
-                (row["id"],),
+    def _mark_ambiguous(self, run_id: str, reason: str) -> int:
+        return self.db.execute(
+            """UPDATE attempts SET status='AMBIGUOUS', reason=?
+               WHERE run_id=? AND status='RESERVED'""",
+            (reason, run_id),
+        ).rowcount
+
+    def renew(self, lease: Lease, seconds: float) -> bool:
+        with self.transaction():
+            now = self.clock()
+            matches = self.db.execute(
+                """UPDATE runs SET lease_until=? WHERE id=? AND generation=? AND owner=?
+                   AND fence=? AND status='RUNNING' AND lease_until>?""",
+                (now + seconds, lease.run_id, lease.generation, lease.owner, lease.fence, now),
             ).rowcount
-            self.event(row["id"], "worker_interrupted", row["cursor"], str(updated))
+            if matches:
+                row = self.get(lease.run_id)
+                self.event(lease.run_id, "lease_renewed", row["cursor"], str(lease.fence))
+            return matches == 1
 
-    def reconcile(self, limit: int = 100) -> int:
-        with self.worker_lock(), self.transaction():
-            rows = self.db.execute(
-                "SELECT * FROM runs WHERE status='RUNNING' ORDER BY created_at,id LIMIT ?",
-                (limit,),
-            ).fetchall()
-            for row in rows:
-                self._recover(row)
-                self.db.execute("UPDATE runs SET status='QUEUED' WHERE id=?", (row["id"],))
-                self.event(row["id"], "dispatch_reconciled", row["cursor"])
-            return len(rows)
+    def release(self, lease: Lease) -> bool:
+        with self.transaction():
+            row = self.get(lease.run_id)
+            if not self._owns(row, lease):
+                return False
+            self._mark_ambiguous(lease.run_id, "worker_shutdown")
+            self.db.execute(
+                "UPDATE runs SET status='QUEUED',owner=NULL,lease_until=NULL WHERE id=?",
+                (lease.run_id,),
+            )
+            self.event(lease.run_id, "worker_shutdown", row["cursor"])
+            return True
+
+    def _owns(self, row: Record, lease: Lease | None) -> bool:
+        return (
+            lease is not None
+            and row["id"] == lease.run_id
+            and row["status"] == "RUNNING"
+            and row["owner"] == lease.owner
+            and row["fence"] == lease.fence
+            and row["generation"] == lease.generation
+            and row["lease_until"] > self.clock()
+        )
+
+    def pending_dispatches(self, limit: int) -> list[Record]:
+        return [
+            dict(row)
+            for row in self.db.execute(
+                """SELECT d.* FROM dispatch d JOIN runs r ON r.id=d.run_id
+                   WHERE r.generation=d.generation AND r.status IN ('QUEUED','RUNNING')
+                   AND d.status='PENDING' AND d.next_try<=? ORDER BY d.next_try,d.run_id LIMIT ?""",
+                (self.clock(), limit),
+            )
+        ]
+
+    def reserve_dispatch(self, run_id: str, generation: int, maximum: int, retry: float) -> bool:
+        with self.transaction():
+            now = self.clock()
+            return (
+                self.db.execute(
+                    """UPDATE dispatch SET attempts=attempts+1,next_try=?
+                   WHERE run_id=? AND generation=? AND status='PENDING' AND next_try<=?
+                   AND attempts<? AND EXISTS (SELECT 1 FROM runs r WHERE r.id=dispatch.run_id
+                   AND r.generation=dispatch.generation AND r.status IN ('QUEUED','RUNNING'))""",
+                    (now + retry, run_id, generation, now, maximum),
+                ).rowcount
+                == 1
+            )
+
+    def mark_sent(self, run_id: str, generation: int) -> bool:
+        with self.transaction():
+            changed = self.db.execute(
+                """UPDATE dispatch SET status='SENT',last_error=NULL
+                   WHERE run_id=? AND generation=? AND status='PENDING'
+                   AND EXISTS (SELECT 1 FROM runs r WHERE r.id=dispatch.run_id
+                               AND r.generation=dispatch.generation)""",
+                (run_id, generation),
+            ).rowcount
+            if changed:
+                self.event(run_id, "dispatch_sent", self.get(run_id)["cursor"])
+            return changed == 1
+
+    def dispatch_error(self, run_id: str, generation: int) -> None:
+        with self.transaction():
+            changed = self.db.execute(
+                """UPDATE dispatch SET last_error='send_failed'
+                   WHERE run_id=? AND generation=? AND status='PENDING'""",
+                (run_id, generation),
+            ).rowcount
+            if changed:
+                self.event(run_id, "dispatch_error", self.get(run_id)["cursor"], "send_failed")
+
+    def dispatch_status(self, run_id: str, generation: int) -> str | None:
+        row = self.db.execute(
+            "SELECT status FROM dispatch WHERE run_id=? AND generation=?",
+            (run_id, generation),
+        ).fetchone()
+        return row["status"] if row else None
+
+    def stale_runs(self, limit: int, grace: float) -> list[Record]:
+        now = self.clock()
+        return [
+            dict(row)
+            for row in self.db.execute(
+                """SELECT r.* FROM runs r JOIN dispatch d
+                   ON d.run_id=r.id AND d.generation=r.generation
+               WHERE r.status='RUNNING' AND r.lease_until<=? AND r.repair_after<=?
+               AND d.status='SENT' ORDER BY r.repair_after,r.lease_until,r.id LIMIT ?""",
+                (now - grace, now, limit),
+            )
+        ]
+
+    def defer_repair(self, run_id: str, fence: int, delay: float) -> None:
+        self.db.execute(
+            "UPDATE runs SET repair_after=? WHERE id=? AND fence=? AND status='RUNNING'",
+            (self.clock() + delay, run_id, fence),
+        )
+
+    def fail_if_stranded(
+        self,
+        run_id: str,
+        generation: int,
+        fence: int,
+        cursor: int,
+        reason: str,
+        *,
+        dispatch_status: str,
+    ) -> bool:
+        with self.transaction():
+            row = self.get(run_id)
+            if (
+                row["generation"] != generation
+                or row["fence"] != fence
+                or row["cursor"] != cursor
+                or row["status"] not in ("QUEUED", "RUNNING")
+                or (row["lease_until"] is not None and row["lease_until"] > self.clock())
+            ):
+                return False
+            dispatch = self.db.execute(
+                "SELECT status FROM dispatch WHERE run_id=? AND generation=?",
+                (run_id, generation),
+            ).fetchone()
+            if dispatch is None or dispatch["status"] != dispatch_status:
+                return False
+            self._fail_unowned(row, reason)
+            return True
+
+    def _fail_unowned(self, row: Record, reason: str) -> None:
+        self._mark_ambiguous(row["id"], reason)
+        self.db.execute(
+            """UPDATE runs SET status='FAILED',reason=?,owner=NULL,lease_until=NULL,
+                   pending_model=NULL WHERE id=?""",
+            (reason, row["id"]),
+        )
+        self.event(row["id"], "failed", row["cursor"], reason)
 
     def steps(self, run_id: str) -> list[Record]:
         return [
@@ -238,9 +412,11 @@ class SQLite:
 
     def _current(self, run_id: str, cursor: int, *, check_deadline: bool = True) -> Record:
         row = self.get(run_id)
-        if row["status"] != "RUNNING" or row["cursor"] != cursor:
+        if not self._owns(row, self.lease):
+            raise StateError("ownership_lost")
+        if row["cursor"] != cursor:
             raise StateError("stale_step")
-        if check_deadline and time.time() >= row["deadline"]:
+        if check_deadline and self.clock() >= row["deadline"]:
             raise StateError("deadline")
         return row
 
@@ -409,8 +585,8 @@ class SQLite:
                 cursor += 1
             status = "SUCCEEDED" if artifact is not None else "FAILED"
             self.db.execute(
-                """UPDATE runs SET cursor=?,status=?,reason=?,report=?,pending_model=NULL
-                   WHERE id=?""",
+                """UPDATE runs SET cursor=?,status=?,reason=?,report=?,pending_model=NULL,
+                       owner=NULL,lease_until=NULL WHERE id=?""",
                 (cursor, status, reason, artifact, run_id),
             )
             self.event(run_id, "completed" if artifact else "failed", cursor, reason)

@@ -43,11 +43,24 @@ Repeating a request ID with the same inputs returns its existing run ID. Set
 
 SQLite stores the cursor, committed steps, model attempt reservations, and
 synthetic effect receipts. Reports and step outputs are stored by SHA-256 and
-verified when read. If a worker is killed, run `worker --once` again against the
-same directory. The worker resumes from the committed cursor, and an interrupted
-model attempt still counts against its budget. `reconcile` returns interrupted
-runs to the local pending state for inspection or later pickup.
+verified when read. If a worker is killed, another polling worker on the same
+data directory can take over when the run lease and queue visibility expire.
+An interrupted model attempt still counts against its budget.
 
-The local store supports one worker at a time on a POSIX filesystem. Recovery
-tests kill the worker at commit boundaries and verify the completed report and
-a single committed synthetic effect. The durable worker uses the mock provider.
+## Local queue and API
+
+Run `.venv/bin/agentinfra worker` in two terminals to process local jobs
+concurrently. Workers claim one job at a time and stop at a committed boundary
+on SIGTERM. Run `.venv/bin/agentinfra reconcile` to retry pending dispatch or
+inspect dead-letter state. Polling workers also run bounded reconciliation.
+
+The SQLite queue and run state use separate databases. Dispatch retries can
+produce duplicate deliveries. The run lease and fencing epoch prevent stale
+workers from advancing a committed step or applying a second synthetic effect.
+The queue models local redelivery and dead letters.
+
+Run `.venv/bin/agentinfra serve --port 8000` for the HTTP API on `127.0.0.1`.
+Send `POST /runs` with an `Idempotency-Key` header and a JSON body such as
+`{"fixture":"unsafe"}`. Use `GET /runs/{id}`, `GET /runs/{id}/events`, and
+`GET /runs/{id}/report` to inspect the run. The API submits jobs and a separate
+worker processes them.

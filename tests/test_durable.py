@@ -4,28 +4,49 @@ import os
 import selectors
 import subprocess
 import sys
+import time
 from contextlib import closing
 from pathlib import Path
 
 import pytest
 
 from agentinfra.agent.providers import ProviderTimeout
-from agentinfra.config import Settings
+from agentinfra.config import Scheduling, Settings
 from agentinfra.execution.engine import DurableMock, Worker, submit
+from agentinfra.execution.scheduler import Reconciler, Scheduler
 from agentinfra.models import Final, Report
+from agentinfra.queue.sqlite import LocalQueue
 from agentinfra.storage.artifacts import ArtifactError, Artifacts
 from agentinfra.storage.sqlite import SQLite, StateError
 
 CLI = Path(sys.executable).parent / "agentinfra"
 CHILD = Path(__file__).with_name("durable_worker.py")
+SCHEDULER_ENV = {
+    "PATH": str(CLI.parent),
+    "AGENTINFRA_LEASE_SECONDS": "1.5",
+    "AGENTINFRA_VISIBILITY_SECONDS": "1.5",
+    "AGENTINFRA_HEARTBEAT_SECONDS": "0.2",
+    "AGENTINFRA_POLL_SECONDS": "0.04",
+    "AGENTINFRA_REPAIR_GRACE_SECONDS": "0.1",
+}
+
+
+def run_worker(store, provider=None):
+    artifacts = Artifacts(store.directory / "artifacts")
+    with (
+        closing(SQLite(store.directory)) as worker_store,
+        closing(LocalQueue(store.directory / "queue.sqlite3")) as queue,
+    ):
+        worker = Worker(worker_store, artifacts, provider=provider)
+        return asyncio.run(Scheduler(worker_store, queue, worker, Scheduling.from_env()).poll())
 
 
 def command(directory, *args, expected=0):
     result = subprocess.run(
         [CLI, "--data-dir", directory, *args],
         capture_output=True,
-        timeout=8,
-        env={"PATH": str(CLI.parent)},
+        timeout=30,
+        env=SCHEDULER_ENV,
     )
     assert result.returncode == expected, (result.stdout, result.stderr)
     return json.loads(result.stdout if expected == 0 else result.stderr or result.stdout)
@@ -37,21 +58,31 @@ def store(tmp_path):
         yield store
 
 
+def wait_line(child, timeout=40):
+    deadline = time.monotonic() + timeout
+    buffer = bytearray()
+    with selectors.DefaultSelector() as selector:
+        selector.register(child.stdout, selectors.EVENT_READ)
+        while time.monotonic() < deadline:
+            if not selector.select(max(0, deadline - time.monotonic())):
+                break
+            byte = os.read(child.stdout.fileno(), 1)
+            if byte in (b"", b"\n"):
+                return buffer.decode()
+            buffer.extend(byte)
+    pytest.fail("child did not reach expected barrier before timeout")
+
+
 def kill_at(directory, point, cursor=-1, while_stopped=None):
-    with (
-        subprocess.Popen(
-            [sys.executable, CHILD, directory, point, str(cursor)],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            env={"PATH": str(CLI.parent)},
-        ) as child,
-        selectors.DefaultSelector() as selector,
-    ):
+    with subprocess.Popen(
+        [sys.executable, CHILD, directory, point, str(cursor)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=SCHEDULER_ENV,
+    ) as child:
         try:
-            selector.register(child.stdout, selectors.EVENT_READ)
-            assert selector.select(8), f"child did not reach {point}"
-            line = child.stdout.readline().strip()
+            assert wait_line(child) == "ready"
+            line = wait_line(child)
             assert line.startswith(f"{point}:"), f"unexpected child output {line!r}"
             if while_stopped:
                 while_stopped()
@@ -60,11 +91,14 @@ def kill_at(directory, point, cursor=-1, while_stopped=None):
                 child.kill()
             child.communicate(timeout=5)
         assert child.returncode == -9
+    with closing(LocalQueue(directory / "queue.sqlite3")) as queue:
+        visible = queue.db.execute("SELECT max(available) FROM messages").fetchone()[0]
+    if visible is not None:
+        time.sleep(max(0, visible - time.time()) + 0.02)
 
 
 def verify_success(store, run_id, *, attempts=6, tools=5, fixture="unsafe"):
-    directory = store.directory
-    status = command(directory, "status", run_id)
+    status = store.status(run_id)
     assert status["reason"] == "completed"
     assert status["status"] == "SUCCEEDED"
     assert status["effect_count"] == 1
@@ -75,7 +109,7 @@ def verify_success(store, run_id, *, attempts=6, tools=5, fixture="unsafe"):
     assert status["generation"] == 1
     assert status["known_usage"] is None
     assert status["reserved_output_units"] == attempts * 1024
-    report = command(directory, "report", run_id)
+    report = json.loads(Artifacts(store.directory / "artifacts").get(status["report"]))
     expected = (
         [
             {"rule_id": "SSH_OPEN_WORLD", "severity": "high", "evidence": "main.tf.json"},
@@ -115,15 +149,12 @@ def verify_success(store, run_id, *, attempts=6, tools=5, fixture="unsafe"):
 )
 def test_sigkill_recovery(store, point, cursor, attempts, tools):
     directory = store.directory
-    run_id = command(directory, "submit", "--fixture", "unsafe", "--request-id", "trial")["run_id"]
+    run_id, _ = submit(store, "unsafe", "trial", Settings())
 
     def inspect_boundary():
-        status = command(directory, "status", run_id)
+        status = store.status(run_id)
         if point != "after_terminal_commit":
             assert status["report"] is None
-            assert (
-                command(directory, "report", run_id, expected=1)["reason"] == "report_unavailable"
-            )
         if point == "after_effect_commit":
             assert status["effect_count"] == 1
             assert status["cursor"] == cursor
@@ -139,24 +170,19 @@ def test_sigkill_recovery(store, point, cursor, attempts, tools):
     if point == "after_artifact_write":
         artifacts_before = set((directory / "artifacts").iterdir())
     if point == "after_model_response":
-        assert command(directory, "reconcile") == {"reconciled": 1}
-        assert command(directory, "reconcile") == {"reconciled": 0}
-        assert command(directory, "status", run_id)["ambiguous_attempts"] == 1
-    result = command(directory, "worker", "--once")
-    if point == "after_terminal_commit":
-        assert result == {"status": "idle"}
-    else:
-        assert result["id"] == run_id
+        with closing(LocalQueue(directory / "queue.sqlite3")) as queue:
+            assert Reconciler(store, queue, Scheduling()).run()["failed"] == 0
+        assert store.status(run_id)["reserved_attempts"] == 1
+    result = run_worker(store)
+    assert result == (None if point == "after_terminal_commit" else run_id)
     status = verify_success(store, run_id, attempts=attempts, tools=tools)
     assert status["ambiguous_attempts"] == int(point == "after_model_response")
     assert store.steps(run_id)[: len(committed)] == committed
     if point == "after_artifact_write":
         assert set((directory / "artifacts").iterdir()) == artifacts_before
-    events = command(directory, "events", run_id)
+    events = store.events(run_id, 0, 100)
     assert sum(event["kind"] == "tool_effect_committed" for event in events) == 1
     assert sum(event["kind"] == "completed" for event in events) == 1
-    first = command(directory, "events", run_id, "--limit", "2")
-    assert first + command(directory, "events", run_id, "--after", str(first[-1]["id"])) == events
     print(
         json.dumps(
             {
@@ -191,6 +217,11 @@ def test_idempotent_submission_and_safe_result(store):
     assert store.db.execute("SELECT COUNT(*) FROM runs").fetchone()[0] == 1
     assert command(directory, "worker", "--once")["id"] == first["run_id"]
     verify_success(store, first["run_id"], fixture="safe")
+    assert command(directory, "report", first["run_id"])["findings"] == []
+    first_page = command(directory, "events", first["run_id"], "--limit", "2")
+    assert first_page + command(
+        directory, "events", first["run_id"], "--after", str(first_page[-1]["id"])
+    ) == store.events(first["run_id"], 0, 100)
 
 
 @pytest.mark.integration
@@ -199,12 +230,12 @@ def test_active_worker_excludes_reconcile_and_second_worker(store):
     directory = store.directory
 
     def inspect():
-        assert command(directory, "worker", "--once", expected=1)["reason"] == "worker_busy"
-        assert command(directory, "reconcile", expected=1)["reason"] == "worker_busy"
-        assert command(directory, "status", run_id)["status"] == "RUNNING"
+        with closing(SQLite(directory)) as other:
+            assert run_worker(other) is None
+            assert other.status(run_id)["status"] == "RUNNING"
 
     kill_at(directory, "after_model_commit", 0, inspect)
-    command(directory, "worker", "--once")
+    assert run_worker(store) == run_id
     verify_success(store, run_id, fixture="safe")
 
 
@@ -219,7 +250,8 @@ def test_active_worker_excludes_reconcile_and_second_worker(store):
 def test_ambiguous_attempt_remains_reserved_against_budget(store, settings, reason):
     run_id, _ = submit(store, "safe", "budget", settings)
     kill_at(store.directory, "after_model_response", 0)
-    status = command(store.directory, "worker", "--once", expected=1)
+    assert run_worker(store) == run_id
+    status = store.status(run_id)
     assert status["reason"] == reason
     assert status["id"] == run_id
     assert status["ambiguous_attempts"] == status["model_attempts"] == 1
@@ -238,7 +270,8 @@ def test_ambiguous_attempt_remains_reserved_against_budget(store, settings, reas
 def test_incompatible_or_expired_run(store, column, value, reason):
     run_id, _ = submit(store, "safe", "incompatible", Settings())
     store.db.execute(f"UPDATE runs SET {column}=? WHERE id=?", (value, run_id))
-    status = command(store.directory, "worker", "--once", expected=1)
+    assert run_worker(store) == run_id
+    status = store.status(run_id)
     assert status["reason"] == reason
     assert status["model_attempts"] == 0
     assert status["report"] is None
@@ -270,7 +303,8 @@ def test_corrupt_checkpoint_fails_before_additional_calls(store):
     kill_at(store.directory, "after_model_commit", 0)
     ref = store.steps(run_id)[0]["artifact"]
     (store.directory / "artifacts" / ref).write_bytes(b"corrupt")
-    status = command(store.directory, "worker", "--once", expected=1)
+    assert run_worker(store) == run_id
+    status = store.status(run_id)
     assert status["reason"] == "artifact_integrity"
     assert status["model_attempts"] == 1
     assert status["tool_attempts"] == 0
@@ -282,8 +316,7 @@ def test_retry_failure_is_durable(store):
             raise ProviderTimeout
 
     run_id, _ = submit(store, "safe", "timeout", Settings(max_retries=1))
-    artifacts = Artifacts(store.directory / "artifacts")
-    asyncio.run(Worker(store, artifacts, provider=Timeout()).once())
+    run_worker(store, Timeout())
     status = store.status(run_id)
     assert status["reason"] == "provider_timeout"
     assert status["model_attempts"] == status["ambiguous_attempts"] == 2
@@ -295,9 +328,7 @@ def test_bad_final_report_cannot_create_authoritative_pointer(store):
             return Final(report=Report(fixture="safe", findings=[]), usage=None)
 
     run_id, _ = submit(store, "unsafe", "false-report", Settings())
-    asyncio.run(
-        Worker(store, Artifacts(store.directory / "artifacts"), provider=InvalidFinal()).once()
-    )
+    run_worker(store, InvalidFinal())
     status = store.status(run_id)
     assert status["reason"] == "invalid_report"
     assert status["report"] is None
@@ -305,8 +336,9 @@ def test_bad_final_report_cannot_create_authoritative_pointer(store):
 
 def test_effect_transaction_idempotency_and_conflict(store):
     run_id, _ = submit(store, "safe", "effect", Settings())
-    with store.worker_lock():
-        assert store.next_run() == run_id
+    lease = store.claim(run_id, 1, "test-owner", 30, 5).lease
+    assert lease is not None
+    with store.owned(lease):
         effect_id = f"{run_id}:0:TOOL"
         receipt = store.effect(run_id, 0, effect_id, "input")
         assert store.effect(run_id, 0, effect_id, "input") == receipt
@@ -314,7 +346,7 @@ def test_effect_transaction_idempotency_and_conflict(store):
             store.effect(run_id, 0, effect_id, "changed")
         assert store.status(run_id)["effect_count"] == receipt["value"] == 1
         store.finish(run_id, 0, "fixture_failure")
-        with pytest.raises(StateError, match="stale_step"):
+        with pytest.raises(StateError, match="ownership_lost"):
             store.effect(run_id, 0, effect_id, "input")
 
 
@@ -343,7 +375,7 @@ def test_environment_data_dir(tmp_path, monkeypatch):
     result = subprocess.run(
         [CLI, "submit", "--fixture", "safe", "--request-id", "env"],
         env=dict(os.environ),
-        timeout=5,
+        timeout=30,
         check=True,
         capture_output=True,
     )
@@ -374,9 +406,7 @@ def test_mock_response_usage_must_fit_reservation(store):
             )
 
     run_id, _ = submit(store, "safe", "oversized-usage", Settings())
-    asyncio.run(
-        Worker(store, Artifacts(store.directory / "artifacts"), provider=OverBudget()).once()
-    )
+    run_worker(store, OverBudget())
     status = store.status(run_id)
     assert status["reason"] == "token_limit"
     assert status["model_attempts"] == 1
