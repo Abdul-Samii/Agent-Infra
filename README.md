@@ -136,3 +136,9 @@ The original terminal record remains available for inspection.
 Each worker handles one job. The managed Compose and ECS configurations cap the
 pool at two workers. Lifecycle fields are additive to existing stored runs.
 Workers reject unsupported checkpoint versions before starting new work.
+
+## Recovery evaluation
+
+[Run the local evaluation](experiments/README.md) to compare stateless restart,
+checkpoint-only restart, and AgentInfra takeover. The harness verifies reports,
+preserved checkpoints, and synthetic effect receipts from saved trial evidence.
